@@ -58,7 +58,8 @@ const AX5_NAME: &str = "ax5 promax";
 const REPORTS: [u8; 2] = [0x12, 0x11];
 const CMD_STATUS: u8 = 0x06;
 const ATTEMPTS: usize = 5;
-const ASLEEP_QUERY_EVERY: Duration = Duration::from_secs(60);
+const ASLEEP_QUERY_EVERY: Duration = Duration::from_secs(15);
+const GRACE_SEC: u32 = 1800;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Status {
@@ -126,6 +127,18 @@ pub fn decode_fields(r: &[u8], fields: &[u16]) -> Option<Status> {
     Some(Status::Reading(p[9] as i32, charging, p[8] == 0 && charging))
 }
 
+fn prefer_reading(mut read: impl FnMut(u8) -> Option<Status>) -> Option<Status> {
+    let mut asleep = false;
+    for report in REPORTS {
+        match read(report) {
+            Some(s @ Status::Reading(..)) => return Some(s),
+            Some(Status::Asleep) => asleep = true,
+            None => {}
+        }
+    }
+    asleep.then_some(Status::Asleep)
+}
+
 fn query(c: &HidColl, fields: &[u16]) -> Option<Status> {
     let d = HidDev::open_feature_only(c)?;
     let len = c.feat_len() as usize;
@@ -135,7 +148,9 @@ fn query(c: &HidColl, fields: &[u16]) -> Option<Status> {
     }
     // The first A5 Ultra shares 3837:100C with the V2 but answers as on 0BDA:4762 (#1135).
     let first_gen = (c.vid, c.pid) == (VID_REALTEK, 0x100C) && product(c) == A5_ULTRA_NAMES[0];
-    REPORTS.iter().find_map(|&report| query_report(&d, report, len, |r| decode_fields(r, fields).or_else(|| decode_a5_ultra(r).filter(|_| first_gen))))
+    prefer_reading(|report| {
+        query_report(&d, report, len, |r| decode_fields(r, fields).or_else(|| decode_a5_ultra(r).filter(|_| first_gen)))
+    })
 }
 
 fn query_report(d: &HidDev, report: u8, len: usize, parse: impl Fn(&[u8]) -> Option<Status>) -> Option<Status> {
@@ -158,7 +173,52 @@ fn query_report(d: &HidDev, report: u8, len: usize, parse: impl Fn(&[u8]) -> Opt
     best
 }
 
-static NEXT_TRY: Mutex<Option<HashMap<(u16, u16), Instant>>> = Mutex::new(None);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Action {
+    Query,
+    ReportOffline,
+    KeepAsleep,
+}
+
+#[derive(Default)]
+struct DeviceState {
+    next_try: Option<Instant>,
+    seen_live: bool,
+    asleep_since: Option<Instant>,
+}
+
+impl DeviceState {
+    /// Before the first live reading (e.g. cold boot while the mouse sleeps) or once the taskbar's
+    /// dimmed grace period has passed, reporting `connected: false` keeps the receiver in the
+    /// taskbar's 10 s quick-poll set so waking the mouse shows up right away.
+    fn should_report_offline(&self, now: Instant) -> bool {
+        !self.seen_live || self.asleep_since.is_some_and(|t| now.saturating_duration_since(t).as_secs() >= u64::from(GRACE_SEC))
+    }
+
+    fn before_poll(&self, now: Instant) -> Action {
+        if self.next_try.is_none_or(|t| now >= t) {
+            Action::Query
+        } else if self.should_report_offline(now) {
+            Action::ReportOffline
+        } else {
+            Action::KeepAsleep
+        }
+    }
+
+    fn on_reading(&mut self) {
+        self.next_try = None;
+        self.seen_live = true;
+        self.asleep_since = None;
+    }
+
+    fn on_asleep(&mut self, now: Instant) -> bool {
+        self.next_try = Some(now + ASLEEP_QUERY_EVERY);
+        self.asleep_since.get_or_insert(now);
+        self.should_report_offline(now)
+    }
+}
+
+static STATES: Mutex<Option<HashMap<(u16, u16), DeviceState>>> = Mutex::new(None);
 
 /// The product string as the shared id's names are written here.
 fn product(c: &HidColl) -> String {
@@ -167,6 +227,20 @@ fn product(c: &HidColl) -> String {
 
 fn known_on_shared_id(product: &str) -> bool {
     A5_ULTRA_NAMES.contains(&product) || product == AX5_NAME
+}
+
+fn base_status(c: &HidColl, vid: u16, pid: u16, cable: bool) -> DeviceStatus {
+    let name = hid::product_string(c);
+    let name = name.trim();
+    DeviceStatus {
+        key: if vid == VID { format!("mchose:{}", hex4(pid)) } else { format!("mchose:{}:{}", hex4(vid), hex4(pid)) },
+        name: if name.is_empty() { "MCHOSE mouse".into() } else { name.to_string() },
+        kind: DeviceKind::Mouse,
+        via: if cable { "USB cable" } else { "2.4 GHz receiver" }.into(),
+        hw: Some((vid, pid)),
+        grace_sec: GRACE_SEC,
+        ..Default::default()
+    }
 }
 
 pub fn poll(ctx: &mut PollContext) {
@@ -180,38 +254,55 @@ pub fn poll(ctx: &mut PollContext) {
         if colls.is_empty() || (vid, pid) == A5_ULTRA && !known_on_shared_id(&product(&colls[0])) {
             continue;
         }
-        let due = {
-            let mut g = NEXT_TRY.lock().unwrap_or_else(|e| e.into_inner());
-            g.get_or_insert_with(HashMap::new).get(&(vid, pid)).is_none_or(|t| Instant::now() >= *t)
+        let action = {
+            let now = Instant::now();
+            let mut g = STATES.lock().unwrap_or_else(|e| e.into_inner());
+            g.get_or_insert_with(HashMap::new).get(&(vid, pid)).map_or(Action::Query, |s| s.before_poll(now))
         };
-        if !due {
-            continue; // asleep: the app keeps showing the last level
-        }
-        let Some((c, status)) = colls.iter().find_map(|c| query(c, fields).map(|s| (c, s))) else { continue };
-        {
-            let mut g = NEXT_TRY.lock().unwrap_or_else(|e| e.into_inner());
-            let m = g.get_or_insert_with(HashMap::new);
-            if status == Status::Asleep {
-                m.insert((vid, pid), Instant::now() + ASLEEP_QUERY_EVERY);
-            } else {
-                m.remove(&(vid, pid));
+        match action {
+            Action::Query => {}
+            Action::ReportOffline => {
+                ctx.add(DeviceStatus { connected: false, ..base_status(&colls[0], vid, pid, false) }, vid, pid);
+                continue;
+            }
+            Action::KeepAsleep => {
+                ctx.claim(vid, pid);
+                continue;
             }
         }
-        let Status::Reading(level, charging, cable) = status else { continue };
-        let name = hid::product_string(c);
-        let name = name.trim();
-        let s = DeviceStatus {
-            key: if vid == VID { format!("mchose:{}", hex4(pid)) } else { format!("mchose:{}:{}", hex4(vid), hex4(pid)) },
-            name: if name.is_empty() { "MCHOSE mouse".into() } else { name.to_string() },
-            kind: DeviceKind::Mouse,
-            via: if cable { "USB cable" } else { "2.4 GHz receiver" }.into(),
-            percent: level,
-            charging,
-            hw: Some((vid, pid)),
-            grace_sec: 1800,
-            ..Default::default()
-        };
-        ctx.add(s, vid, pid);
+        let mut found: Option<(&HidColl, Status)> = None;
+        for c in &colls {
+            match query(c, fields) {
+                Some(s @ Status::Reading(..)) => {
+                    found = Some((c, s));
+                    break;
+                }
+                Some(Status::Asleep) if found.is_none() => found = Some((c, Status::Asleep)),
+                _ => {}
+            }
+        }
+        let Some((c, status)) = found else { continue };
+        match status {
+            Status::Reading(level, charging, cable) => {
+                {
+                    let mut g = STATES.lock().unwrap_or_else(|e| e.into_inner());
+                    g.get_or_insert_with(HashMap::new).entry((vid, pid)).or_default().on_reading();
+                }
+                let s = DeviceStatus { percent: level, charging, ..base_status(c, vid, pid, cable) };
+                ctx.add(s, vid, pid);
+            }
+            Status::Asleep => {
+                let report_offline = {
+                    let mut g = STATES.lock().unwrap_or_else(|e| e.into_inner());
+                    g.get_or_insert_with(HashMap::new).entry((vid, pid)).or_default().on_asleep(Instant::now())
+                };
+                if report_offline {
+                    ctx.add(DeviceStatus { connected: false, ..base_status(c, vid, pid, false) }, vid, pid);
+                } else {
+                    ctx.claim(vid, pid);
+                }
+            }
+        }
     }
 }
 
@@ -297,5 +388,46 @@ mod tests {
         assert_eq!(decode_ax5(&short(&[0, 0, 0, 0, 0, 0, 0, 0, 0x09, 101, 0])), None);
         assert_eq!(decode_ax5(&reply(&good)), None);
         assert!(known_on_shared_id("ax5 promax") && known_on_shared_id("a5 ultra") && known_on_shared_id("g3 mouse 8k") && !known_on_shared_id("other"));
+    }
+
+    #[test]
+    fn prefers_reading_over_asleep_across_reports() {
+        assert_eq!(
+            prefer_reading(|r| match r {
+                0x12 => Some(Status::Asleep),
+                0x11 => Some(Status::Reading(64, false, false)),
+                _ => None,
+            }),
+            Some(Status::Reading(64, false, false))
+        );
+        assert_eq!(
+            prefer_reading(|r| match r {
+                0x12 => Some(Status::Asleep),
+                _ => None,
+            }),
+            Some(Status::Asleep)
+        );
+        assert_eq!(prefer_reading(|_| None), None);
+    }
+
+    #[test]
+    fn cold_boot_asleep_stays_in_quick_poll_until_first_reading() {
+        let t0 = Instant::now();
+        let mut st = DeviceState::default();
+        assert_eq!(st.before_poll(t0), Action::Query);
+        // Cold boot while mouse sleeps: reports offline so quick polls keep watching.
+        assert!(st.on_asleep(t0));
+        assert_eq!(st.before_poll(t0 + Duration::from_secs(10)), Action::ReportOffline);
+        assert_eq!(st.before_poll(t0 + ASLEEP_QUERY_EVERY), Action::Query);
+        // Once seen live, sleeping keeps the dimmed taskbar entry during the grace period.
+        st.on_reading();
+        let t1 = t0 + Duration::from_secs(30);
+        assert!(!st.on_asleep(t1));
+        assert_eq!(st.before_poll(t1 + Duration::from_secs(10)), Action::KeepAsleep);
+        assert_eq!(st.before_poll(t1 + ASLEEP_QUERY_EVERY), Action::Query);
+        // After the grace period expires, report offline again so quick polls resume watching.
+        let t2 = t1 + Duration::from_secs(u64::from(GRACE_SEC));
+        assert!(st.on_asleep(t2));
+        assert_eq!(st.before_poll(t2 + Duration::from_secs(10)), Action::ReportOffline);
     }
 }
